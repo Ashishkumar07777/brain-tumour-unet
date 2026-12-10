@@ -1,3 +1,15 @@
+"""Train a 2D U-Net for whole-tumour segmentation.
+
+Example:
+    python src/train.py ^
+        --data-root data/Task01_BrainTumour ^
+        --split-file /content/drive/MyDrive/brain-tumour-unet/split.json ^
+        --run-dir /content/drive/MyDrive/brain-tumour-unet/runs/baseline
+
+The test partition is indexed by get_cases() but its image and label
+volumes are never loaded by this training script.
+"""
+
 import argparse
 import hashlib
 import json
@@ -31,9 +43,25 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="Train the 2D U-Net tumour segmentation model."
     )
-    parser.add_argument("--data-root", type=Path, required=True)
-    parser.add_argument("--split-file", type=Path, required=True)
-    parser.add_argument("--run-dir", type=Path, required=True)
+
+    parser.add_argument(
+        "--data-root",
+        type=Path,
+        required=True,
+        help="Folder containing imagesTr and labelsTr.",
+    )
+    parser.add_argument(
+        "--split-file",
+        type=Path,
+        required=True,
+        help="Original patient-level split JSON stored in Drive.",
+    )
+    parser.add_argument(
+        "--run-dir",
+        type=Path,
+        required=True,
+        help="Directory for checkpoints, logs, and configuration.",
+    )
 
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--volumes-per-epoch", type=int, default=48)
@@ -42,22 +70,36 @@ def parse_args():
         "--val-volumes",
         type=int,
         default=24,
-        help="Validation volumes per epoch; 0 uses all validation cases.",
+        help="Validation volumes per epoch. Use 0 for all 73.",
     )
+
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--patch-size", type=int, default=128)
     parser.add_argument("--base-channels", type=int, default=16)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-5)
     parser.add_argument("--threshold", type=float, default=0.5)
+
     parser.add_argument(
         "--loss",
         choices=("dice_bce", "dice"),
         default="dice_bce",
     )
+
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--patience", type=int, default=6)
-    parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="Run a very small pipeline test instead of full training.",
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Optional checkpoint, normally run-dir/last.pt.",
+    )
+
     return parser.parse_args()
 
 
@@ -65,13 +107,30 @@ def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+
+    with Path(path).open("rb") as file:
+        for block in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def validate_unique(values, name):
+    if len(values) != len(set(values)):
+        raise ValueError(f"Duplicate cases found in {name} split.")
 
 
 def prepare_split(source, destination):
     """
-    Preserve the original Drive split while adapting 'validation' to the
-    'val' key expected by src/data.py.
+    Read the original split without modifying it and create a compatible
+    copy using the 'val' key expected by src/data.py.
     """
     source = Path(source)
     destination = Path(destination)
@@ -81,55 +140,145 @@ def prepare_split(source, destination):
 
     saved = json.loads(source.read_text(encoding="utf-8"))
 
-    validation = saved.get("validation", saved.get("val"))
+    validation = saved.get("validation")
     if validation is None:
-        raise KeyError("Split contains neither 'validation' nor 'val'.")
+        validation = saved.get("val")
+
+    if validation is None:
+        raise KeyError(
+            "The split contains neither 'validation' nor 'val'."
+        )
 
     split = {
         "seed": saved.get("seed", 42),
-        "train": saved["train"],
-        "val": validation,
-        "test": saved["test"],
+        "train": list(saved["train"]),
+        "val": list(validation),
+        "test": list(saved["test"]),
     }
+
+    validate_unique(split["train"], "training")
+    validate_unique(split["val"], "validation")
+    validate_unique(split["test"], "test")
 
     train = set(split["train"])
     val = set(split["val"])
     test = set(split["test"])
 
-    if len(train) != len(split["train"]):
-        raise ValueError("Duplicate cases in training split.")
-    if len(val) != len(split["val"]):
-        raise ValueError("Duplicate cases in validation split.")
-    if len(test) != len(split["test"]):
-        raise ValueError("Duplicate cases in test split.")
+    if not train.isdisjoint(val):
+        raise ValueError("Training/validation patient overlap detected.")
+    if not train.isdisjoint(test):
+        raise ValueError("Training/test patient overlap detected.")
+    if not val.isdisjoint(test):
+        raise ValueError("Validation/test patient overlap detected.")
 
-    if not train.isdisjoint(val) or not train.isdisjoint(test) \
-            or not val.isdisjoint(test):
-        raise ValueError("Patient-level data leakage detected.")
+    actual_sizes = (len(train), len(val), len(test))
+    expected_sizes = (338, 73, 73)
 
-    expected = (338, 73, 73)
-    actual = (len(train), len(val), len(test))
-
-    if actual != expected:
+    if actual_sizes != expected_sizes:
         raise ValueError(
-            f"Unexpected split sizes {actual}; expected {expected}."
+            f"Unexpected split sizes {actual_sizes}; "
+            f"expected {expected_sizes}."
         )
 
+    if len(train | val | test) != 484:
+        raise ValueError(
+            "The split does not contain exactly 484 unique cases."
+        )
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(
         json.dumps(split, indent=2),
         encoding="utf-8",
     )
 
-    fingerprint = hashlib.sha256(source.read_bytes()).hexdigest()
-    return split, fingerprint
+    return split, sha256_file(source)
 
 
-def run_validation(model, cases, device, limit, threshold):
+def build_batch(batch, patch_size):
+    """
+    Convert data.py patches into:
+        image: [B, 4, H, W]
+        mask:  [B, 1, H, W]
+    """
+    x_np = np.stack(
+        [np.asarray(item[0], dtype=np.float32) for item in batch]
+    )
+    y_np = np.stack(
+        [np.asarray(item[1], dtype=np.float32) for item in batch]
+    )
+
+    if x_np.ndim != 4:
+        raise ValueError(f"Unexpected image batch shape: {x_np.shape}")
+
+    # data.py normally returns H x W x 4, producing B x H x W x 4.
+    if x_np.shape[-1] == 4 and x_np.shape[1] != 4:
+        x_np = x_np.transpose(0, 3, 1, 2)
+    elif x_np.shape[1] != 4:
+        raise ValueError(
+            f"Cannot identify the MRI channel dimension: {x_np.shape}"
+        )
+
+    # data.py normally returns H x W, producing B x H x W.
+    if y_np.ndim == 3:
+        y_np = y_np[:, None, :, :]
+    elif y_np.ndim == 4:
+        if y_np.shape[1] != 1 and y_np.shape[-1] == 1:
+            y_np = y_np.transpose(0, 3, 1, 2)
+        elif y_np.shape[1] != 1:
+            raise ValueError(
+                f"Cannot identify the mask channel dimension: {y_np.shape}"
+            )
+    else:
+        raise ValueError(f"Unexpected mask batch shape: {y_np.shape}")
+
+    x_np = np.ascontiguousarray(x_np, dtype=np.float32)
+    y_np = np.ascontiguousarray(y_np, dtype=np.float32)
+
+    expected_x = (
+        len(batch),
+        4,
+        patch_size,
+        patch_size,
+    )
+    expected_y = (
+        len(batch),
+        1,
+        patch_size,
+        patch_size,
+    )
+
+    if x_np.shape != expected_x:
+        raise ValueError(
+            f"Image batch shape {x_np.shape}; expected {expected_x}."
+        )
+    if y_np.shape != expected_y:
+        raise ValueError(
+            f"Mask batch shape {y_np.shape}; expected {expected_y}."
+        )
+
+    if not np.isfinite(x_np).all():
+        raise ValueError("The image batch contains non-finite values.")
+
+    return (
+        torch.from_numpy(x_np),
+        torch.from_numpy(y_np),
+    )
+
+
+@torch.inference_mode()
+def run_validation(
+    model,
+    cases,
+    device,
+    limit,
+    threshold,
+):
     model.eval()
 
-    selected = (
-        cases if limit == 0 else cases[:min(limit, len(cases))]
-    )
+    if limit == 0:
+        selected = cases
+    else:
+        selected = cases[:min(limit, len(cases))]
 
     if not selected:
         raise ValueError("No validation cases were supplied.")
@@ -140,14 +289,16 @@ def run_validation(model, cases, device, limit, threshold):
         image, target, _, _ = load_volume(case)
 
         prediction = predict_volume(
-            model,
-            image,
-            device,
+            model=model,
+            image=image,
+            device=device,
             threshold=threshold,
             batch_size=8,
         )
 
-        rows.append(segmentation_scores(prediction, target))
+        rows.append(
+            segmentation_scores(prediction, target)
+        )
 
         if index % 8 == 0 or index == len(selected):
             print(
@@ -161,6 +312,115 @@ def run_validation(model, cases, device, limit, threshold):
     }
 
 
+def create_checkpoint(
+    model,
+    optimizer,
+    scheduler,
+    scaler,
+    config,
+    epoch,
+    best_dice,
+    stale_epochs,
+    history,
+    rng,
+    current_dice,
+):
+    return {
+        "model_state": model.state_dict(),
+        "optimizer_state": optimizer.state_dict(),
+        "scheduler_state": scheduler.state_dict(),
+        "scaler_state": scaler.state_dict(),
+        "config": config,
+        "epoch": epoch,
+        "validation_dice": float(current_dice),
+        "best_dice": float(best_dice),
+        "stale_epochs": stale_epochs,
+        "history": history,
+        "python_random_state": random.getstate(),
+        "numpy_random_state": np.random.get_state(),
+        "torch_random_state": torch.get_rng_state(),
+        "sample_rng_state": rng.bit_generator.state,
+        "cuda_random_states": (
+            torch.cuda.get_rng_state_all()
+            if torch.cuda.is_available()
+            else None
+        ),
+    }
+
+
+def restore_checkpoint(
+    path,
+    model,
+    optimizer,
+    scheduler,
+    scaler,
+    rng,
+    device,
+):
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {path}")
+
+    checkpoint = torch.load(
+        path,
+        map_location=device,
+        weights_only=False,
+    )
+
+    model.load_state_dict(checkpoint["model_state"])
+
+    if "optimizer_state" in checkpoint:
+        optimizer.load_state_dict(checkpoint["optimizer_state"])
+
+    if "scheduler_state" in checkpoint:
+        scheduler.load_state_dict(checkpoint["scheduler_state"])
+
+    if "scaler_state" in checkpoint:
+        scaler.load_state_dict(checkpoint["scaler_state"])
+
+    if "python_random_state" in checkpoint:
+        random.setstate(checkpoint["python_random_state"])
+
+    if "numpy_random_state" in checkpoint:
+        np.random.set_state(checkpoint["numpy_random_state"])
+
+    if "torch_random_state" in checkpoint:
+        torch.set_rng_state(
+            checkpoint["torch_random_state"].cpu()
+        )
+
+    if (
+        checkpoint.get("cuda_random_states") is not None
+        and torch.cuda.is_available()
+    ):
+        torch.cuda.set_rng_state_all(
+            checkpoint["cuda_random_states"]
+        )
+
+    if "sample_rng_state" in checkpoint:
+        rng.bit_generator.state = checkpoint["sample_rng_state"]
+
+    start_epoch = int(checkpoint["epoch"]) + 1
+    best_dice = float(
+        checkpoint.get(
+            "best_dice",
+            checkpoint.get("validation_dice", -1.0),
+        )
+    )
+    stale_epochs = int(checkpoint.get("stale_epochs", 0))
+    history = list(checkpoint.get("history", []))
+
+    print(f"Resumed checkpoint: {path}")
+    print(f"Checkpoint epoch: {checkpoint['epoch']}")
+    print(f"Best validation Dice so far: {best_dice:.4f}")
+
+    return (
+        start_epoch,
+        best_dice,
+        stale_epochs,
+        history,
+    )
+
+
 def main():
     args = parse_args()
 
@@ -170,6 +430,16 @@ def main():
         args.slices_per_volume = 4
         args.val_volumes = 1
         args.batch_size = 2
+        args.patience = 1
+
+    if args.epochs < 1:
+        raise ValueError("--epochs must be at least 1.")
+    if args.volumes_per_epoch < 1:
+        raise ValueError("--volumes-per-epoch must be at least 1.")
+    if args.slices_per_volume < 1:
+        raise ValueError("--slices-per-volume must be at least 1.")
+    if args.batch_size < 1:
+        raise ValueError("--batch-size must be at least 1.")
 
     set_seed(args.seed)
     args.run_dir.mkdir(parents=True, exist_ok=True)
@@ -179,13 +449,24 @@ def main():
     )
 
     print(f"Device: {device}")
+
     if device.type == "cuda":
         print(f"GPU: {torch.cuda.get_device_name(0)}")
+        print(
+            "VRAM:",
+            round(
+                torch.cuda.get_device_properties(0).total_memory
+                / 1024**3,
+                2,
+            ),
+            "GB",
+        )
         torch.backends.cudnn.benchmark = True
     else:
         print("WARNING: Full CPU training is not recommended.")
 
     run_split_path = args.run_dir / "split.json"
+
     split, split_fingerprint = prepare_split(
         args.split_file,
         run_split_path,
@@ -200,9 +481,9 @@ def main():
     )
 
     print(
-        f"Cases — train: {len(cases['train'])}, "
-        f"validation: {len(cases['val'])}, "
-        f"test: {len(cases['test'])} (not loaded)"
+        f"Cases: train={len(cases['train'])}, "
+        f"validation={len(cases['val'])}, "
+        f"test={len(cases['test'])} (not loaded)"
     )
 
     config = {
@@ -215,6 +496,7 @@ def main():
         "validation": len(split["val"]),
         "test": len(split["test"]),
     }
+    config["device"] = str(device)
 
     (args.run_dir / "config.json").write_text(
         json.dumps(config, indent=2),
@@ -237,34 +519,72 @@ def main():
     )
 
     use_amp = device.type == "cuda"
-    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+
+    try:
+        scaler = torch.amp.GradScaler(
+            "cuda",
+            enabled=use_amp,
+        )
+    except (AttributeError, TypeError):
+        scaler = torch.cuda.amp.GradScaler(
+            enabled=use_amp
+        )
+
     writer = SummaryWriter(
         log_dir=str(args.run_dir / "tensorboard")
     )
 
     rng = np.random.default_rng(args.seed)
 
+    start_epoch = 1
     best_dice = -1.0
     stale_epochs = 0
     history = []
 
-    for epoch in range(1, args.epochs + 1):
+    if args.resume is not None:
+        (
+            start_epoch,
+            best_dice,
+            stale_epochs,
+            history,
+        ) = restore_checkpoint(
+            path=args.resume,
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            scaler=scaler,
+            rng=rng,
+            device=device,
+        )
+
+    if start_epoch > args.epochs:
+        print(
+            "The checkpoint has already reached or exceeded "
+            "--epochs. Increase --epochs to continue."
+        )
+        writer.close()
+        return
+
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
-        started = time.time()
-        losses = []
+        epoch_started = time.time()
+        epoch_losses = []
 
         volume_count = min(
             args.volumes_per_epoch,
             len(cases["train"]),
         )
+
         order = rng.permutation(
             len(cases["train"])
         )[:volume_count]
 
-        for volume_number, case_index in enumerate(order, start=1):
-            image, target, _, _ = load_volume(
-                cases["train"][int(case_index)]
-            )
+        for volume_number, case_index in enumerate(
+            order,
+            start=1,
+        ):
+            training_case = cases["train"][int(case_index)]
+            image, target, _, _ = load_volume(training_case)
 
             patches = make_training_patches(
                 image=image,
@@ -274,14 +594,22 @@ def main():
                 rng=rng,
             )
 
-            for start in range(0, len(patches), args.batch_size):
-                batch = patches[start:start + args.batch_size]
+            for start in range(
+                0,
+                len(patches),
+                args.batch_size,
+            ):
+                batch = patches[
+                    start:start + args.batch_size
+                ]
 
-                x_np = np.stack([item[0] for item in batch])
-                y_np = np.stack([item[1] for item in batch])
+                x, y = build_batch(
+                    batch,
+                    args.patch_size,
+                )
 
-                x = torch.from_numpy(x_np).to(device)
-                y = torch.from_numpy(y_np).to(device)
+                x = x.to(device, non_blocking=True)
+                y = y.to(device, non_blocking=True)
 
                 optimizer.zero_grad(set_to_none=True)
 
@@ -296,17 +624,26 @@ def main():
                         kind=args.loss,
                     )
 
+                if not torch.isfinite(loss):
+                    raise RuntimeError(
+                        f"Non-finite loss at epoch {epoch}, "
+                        f"batch {start}: {loss.item()}"
+                    )
+
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
 
                 torch.nn.utils.clip_grad_norm_(
                     model.parameters(),
-                    5.0,
+                    max_norm=5.0,
                 )
 
                 scaler.step(optimizer)
                 scaler.update()
-                losses.append(float(loss.detach().cpu()))
+
+                epoch_losses.append(
+                    float(loss.detach().cpu())
+                )
 
             if (
                 volume_number % 8 == 0
@@ -315,26 +652,40 @@ def main():
                 print(
                     f"Epoch {epoch:02d} | "
                     f"volume {volume_number}/{volume_count} | "
-                    f"loss {np.mean(losses):.4f}",
+                    f"loss={np.mean(epoch_losses):.4f}",
                     flush=True,
                 )
 
-        train_loss = float(np.mean(losses))
+        if not epoch_losses:
+            raise RuntimeError(
+                f"No optimisation steps were run in epoch {epoch}."
+            )
+
+        train_loss = float(np.mean(epoch_losses))
 
         validation = run_validation(
-            model,
-            cases["val"],
-            device,
-            args.val_volumes,
-            args.threshold,
+            model=model,
+            cases=cases["val"],
+            device=device,
+            limit=args.val_volumes,
+            threshold=args.threshold,
         )
 
         scheduler.step(validation["dice"])
 
-        writer.add_scalar("loss/train", train_loss, epoch)
+        writer.add_scalar(
+            "loss/train",
+            train_loss,
+            epoch,
+        )
         writer.add_scalar(
             "dice/validation",
             validation["dice"],
+            epoch,
+        )
+        writer.add_scalar(
+            "iou/validation",
+            validation["iou"],
             epoch,
         )
         writer.add_scalar(
@@ -343,7 +694,7 @@ def main():
             epoch,
         )
 
-        elapsed = time.time() - started
+        elapsed = time.time() - epoch_started
 
         history.append({
             "epoch": epoch,
@@ -362,28 +713,42 @@ def main():
             f"loss={train_loss:.4f} | "
             f"val Dice={validation['dice']:.4f} | "
             f"val IoU={validation['iou']:.4f} | "
-            f"{elapsed / 60:.1f} min"
+            f"time={elapsed / 60:.1f} min"
         )
 
-        if validation["dice"] > best_dice + 1e-4:
+        improved = (
+            validation["dice"] > best_dice + 1e-4
+        )
+
+        if improved:
             best_dice = validation["dice"]
             stale_epochs = 0
-
-            checkpoint_path = args.run_dir / "best.pt"
-
-            torch.save(
-                {
-                    "model_state": model.state_dict(),
-                    "config": config,
-                    "epoch": epoch,
-                    "validation_dice": best_dice,
-                },
-                checkpoint_path,
-            )
-
-            print(f"Saved best checkpoint: {checkpoint_path}")
+            print(f"New best validation Dice: {best_dice:.4f}")
         else:
             stale_epochs += 1
+
+        checkpoint = create_checkpoint(
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            scaler=scaler,
+            config=config,
+            epoch=epoch,
+            best_dice=best_dice,
+            stale_epochs=stale_epochs,
+            history=history,
+            rng=rng,
+            current_dice=validation["dice"],
+        )
+
+        if improved:
+            best_path = args.run_dir / "best.pt"
+            torch.save(checkpoint, best_path)
+            print(f"Saved best checkpoint: {best_path}")
+
+        last_path = args.run_dir / "last.pt"
+        torch.save(checkpoint, last_path)
+        print(f"Saved resumable checkpoint: {last_path}")
 
         if stale_epochs >= args.patience:
             print("Early stopping triggered.")
@@ -391,9 +756,10 @@ def main():
 
     writer.close()
 
+    print("\nTraining finished.")
     print(f"Best validation Dice: {best_dice:.4f}")
     print(f"Run directory: {args.run_dir}")
-    print("No test images were loaded or evaluated.")
+    print("No test images or test labels were loaded.")
 
 
 if __name__ == "__main__":

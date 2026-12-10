@@ -1,0 +1,17 @@
+.vs/
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+
+data/
+runs/
+outputs/
+
+*.nii
+*.nii.gz
+*.pt
+*.pth
+*.ckpt
+.env
